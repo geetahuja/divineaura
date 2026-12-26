@@ -1,4 +1,5 @@
 import "server-only"
+import { photoMotion, type Motion } from "@lib/util/photo-motion"
 import { sdk } from "@lib/config"
 import { parseTag, TagKind } from "@lib/slug"
 import { HttpTypes } from "@medusajs/types"
@@ -39,6 +40,12 @@ export type CatalogueProduct = {
   single_variant_id: string | null
   // Approved reviews only; null when the product has none (cards then show no stars).
   rating: { average: number; count: number } | null
+  // Card effects, from Admin → product → Metadata. aura: "#8E6CCF" (hover glow colour).
+  // spin_sprite: URL of one image holding square turntable frames side by side.
+  aura: string | null
+  spin_sprite: string | null
+  // How the ordinary photo moves on hover when there is no spin_sprite (lib/util/photo-motion.ts).
+  motion: Motion | null
 }
 
 export async function listCategories(): Promise<Category[]> {
@@ -96,6 +103,13 @@ export const categoryTrail = (cat: Category, all: Category[]): Category[] => {
   const parent = cat.parent_id ? all.find((c) => c.id === cat.parent_id) : undefined
   return parent ? [...categoryTrail(parent, all), cat] : [cat]
 }
+// Handles of the given categories and all their parents ("gemstone-bracelets" → also "bracelets").
+export const categoryHandles = (ids: string[], all: Category[]) =>
+  ids.flatMap((id) => {
+    const cat = all.find((c) => c.id === id)
+    return cat ? categoryTrail(cat, all).map((c) => c.handle) : []
+  })
+
 export const categoryHref = (cat: Category, all: Category[]) =>
   `/category/${categoryTrail(cat, all).map((c) => c.handle).join("/")}`
 
@@ -123,9 +137,14 @@ type RawProduct = {
   tags?: { value: string }[] | null
   variants?: RawVariant[] | null
   product_specs?: { material?: string | null; stone_type?: string | null } | null
+  metadata?: Record<string, unknown> | null
 }
 
-const toCatalogueProduct = (p: RawProduct): CatalogueProduct => {
+// Admin-entered values end up in inline styles and <img src>: accept only a hex colour / http(s) or root-relative URL.
+export const safeHex = (v: unknown) => (typeof v === "string" && /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(v) ? v : null)
+export const safeUrl = (v: unknown) => (typeof v === "string" && /^(https?:\/\/|\/(?!\/))\S+$/.test(v) ? v : null)
+
+const toCatalogueProduct = (p: RawProduct, categories: Category[]): CatalogueProduct => {
   const variants = (p.variants ?? []).filter((v) => v.calculated_price?.calculated_amount != null)
   const cheapest = [...variants].sort(
     (a, b) => a.calculated_price!.calculated_amount! - b.calculated_price!.calculated_amount!
@@ -150,6 +169,9 @@ const toCatalogueProduct = (p: RawProduct): CatalogueProduct => {
     in_stock: (p.variants ?? []).some(inStock),
     single_variant_id: p.variants?.length === 1 && inStock(p.variants[0]) ? p.variants[0].id : null,
     rating: null,
+    aura: safeHex(p.metadata?.aura),
+    spin_sprite: safeUrl(p.metadata?.spin_sprite),
+    motion: photoMotion(categoryHandles((p.categories ?? []).map((c) => c.id), categories), p.metadata?.motion),
   }
 }
 
@@ -162,7 +184,7 @@ export async function listCatalogue(): Promise<CatalogueProduct[]> {
     return []
   }
   const fields = [
-    "id,title,handle,thumbnail,created_at,collection_id",
+    "id,title,handle,thumbnail,created_at,collection_id,metadata",
     "*categories",
     "tags.value",
     "*variants",
@@ -182,6 +204,6 @@ export async function listCatalogue(): Promise<CatalogueProduct[]> {
       break
     }
   }
-  const ratings = await getRatingSummaries()
-  return all.map((p) => ({ ...toCatalogueProduct(p), rating: ratings[p.id] ?? null }))
+  const [ratings, categories] = await Promise.all([getRatingSummaries(), listCategories()])
+  return all.map((p) => ({ ...toCatalogueProduct(p, categories), rating: ratings[p.id] ?? null }))
 }
